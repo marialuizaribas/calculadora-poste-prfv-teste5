@@ -1,0 +1,321 @@
+// ============================================================
+//  calculo.js — Motor de cálculo estrutural — Postes PRFV
+//
+//  Implementa exatamente os 9 passos da planilha:
+//
+//  Passo 1: Módulos E1, E2, ν12, ν21, G12 (regra das misturas)
+//  Passo 2: Matriz Q global [Q11, Q12, Q22, Q66]
+//  Passo 3: Matrizes Qxy± por ângulo e Qxy = Qxy+ + Qxy-
+//  Passo 4: Número de hélices = ARRED.CIMA(Øbase × π / largura_pente)
+//  Passo 5: Espessura por camada (t fibra + t resina) em cada segmento
+//  Passo 6: E1, E2, G, I, w, M, W, S para 1 camada
+//  Passo 7: Quantidade de camadas = ARRED.CIMA(CS_desejado / CS_1cam)
+//  Passo 8: Recalcula tudo com a espessura final (n_cam × t)
+//  Passo 9: Resultados: camadas, CS real, flecha, peso, consumos
+// ============================================================
+
+function calcularPoste(dados) {
+
+  // ------ ENTRADAS ------
+  const altura      = dados.altura;               // m
+  const L_emp       = dados.L_emp;                // m
+  const D_base_mm   = dados.D_base;               // mm — diâmetro interno base
+  const D_topo_mm   = dados.D_topo;               // mm — diâmetro interno topo
+  const F           = dados.F_nom * 10;           // daN → N
+  const CS_min      = dados.CS_min;
+  const flecha_max_pct = dados.flecha_max;
+
+  const angulo_graus   = dados.angulo;
+  const n_fios         = dados.n_fios;
+  const larg_pente     = dados.largura_pente;     // mm
+  const tex            = dados.tex;               // g/km
+  const pct_fibra      = dados.pct_fibra  / 100;  // 0.70
+  const pct_resina     = dados.pct_resina / 100;  // 0.30
+
+  const Ef  = dados.Ef;   const nuf = dados.nuf;  const df = dados.df;
+  const Em  = dados.Em;   const num = dados.num;  const dm = dados.dm;
+  const sig_f = dados.sig_f;   // MPa
+
+  const L_util = altura - L_emp;                  // comprimento útil (acima do solo)
+  const flecha_limite = (flecha_max_pct / 100) * altura * 1000; // mm
+  const angulo_rad = angulo_graus * Math.PI / 180;
+
+  // ============================================================
+  // PASSO 1 — Módulos da lâmina (regra das misturas)
+  // ============================================================
+  // Frações volumétricas a partir das frações em massa
+  const vol_f = pct_fibra  / df;
+  const vol_m = pct_resina / dm;
+  const vol_T = vol_f + vol_m;
+  const Vf = vol_f / vol_T;
+  const Vm = vol_m / vol_T;
+
+  const E1   = Vf*Ef + Vm*Em;
+  const E2   = (Em/(1-num*num)) * (1+0.85*Vf*Vf) /
+               (Math.pow(1-Vf,1.25) + (Em/Ef)*Vf/(1-num*num));
+  const n12  = Vf*nuf + Vm*num;
+  const n21  = n12 * E2 / E1;
+  const G12  = Em * (1+0.6*Math.pow(Vf,0.5)) /
+               (Math.pow(1-Vf,1.25) + Vf/(1-num*num));
+  const dens = Vf*df + Vm*dm;   // g/cm³
+
+  // ============================================================
+  // PASSO 2 — Matriz Q global (eixo local)
+  // ============================================================
+  const dQ  = 1 - n12*n21;
+  const Q11 = E1  / dQ;
+  const Q12 = n21*E1 / dQ;
+  const Q22 = E2  / dQ;
+  const Q66 = G12;
+
+  // ============================================================
+  // PASSO 3 — Matrizes Qxy± transformadas e Qxy = Qxy+ + Qxy-
+  // ============================================================
+  function calcQxy(th) {
+    const c=Math.cos(th), s=Math.sin(th);
+    const c2=c*c, s2=s*s, cs=c*s;
+    return {
+      xx: Q11*c2*c2 + 2*(Q12+2*Q66)*s2*c2 + Q22*s2*s2,
+      yy: Q11*s2*s2 + 2*(Q12+2*Q66)*s2*c2 + Q22*c2*c2,
+      xy: (Q11+Q22-4*Q66)*s2*c2 + Q12*(s2*s2+c2*c2),
+      zz: (Q11+Q22-2*Q12-2*Q66)*s2*c2 + Q66*(s2*s2+c2*c2),
+    };
+  }
+  const Qp = calcQxy( angulo_rad);   // +θ
+  const Qn = calcQxy(-angulo_rad);   // −θ
+  // Qxy total = Qxy+ + Qxy- (por unidade de espessura)
+  const Qxy = {
+    xx: Qp.xx + Qn.xx,
+    yy: Qp.yy + Qn.yy,
+    xy: Qp.xy + Qn.xy,
+    zz: Qp.zz + Qn.zz,
+  };
+
+  // ============================================================
+  // PASSO 4 — Número de hélices (ARREDONDAR.PARA.CIMA)
+  // n_helices = ARRED.CIMA(Øbase × π / largura_pente)
+  // ============================================================
+  const n_helices = Math.ceil(D_base_mm * Math.PI / larg_pente);
+
+  // ============================================================
+  // PASSO 5 — Espessura por camada em cada segmento
+  //
+  // Para cada segmento:
+  //   ld' = (Øinterno × π / n_helices) × cos(θ)   [mm]
+  //   C   = n_fios × TEX / ld'                     [g/m²]
+  //   t_fibra  = C / (df × 1.000.000)              [mm]
+  //   t_resina = C × (pct_resina/pct_fibra) / (dm × 1.000.000) [mm]
+  //   t_total  = t_fibra + t_resina
+  // ============================================================
+  function espessuraCamada(Di_mm) {
+    const ld = (Di_mm * Math.PI / n_helices) * Math.cos(angulo_rad); // mm
+    const C  = (n_fios * tex / 1000) / (ld / 1000);                  // g/m²
+    const t_f = C / (df * 1e6);   // mm  (df em g/cm³ → g/mm³ = df/1e3; C em g/m² = g/(1e6mm²))
+    // Simplificando: t_f (mm) = C (g/m²) / (df (g/cm³) × 1000 (cm³/L→mm³ cancel))
+    // Fórmula da planilha: C(g/m²) / (densidade_fibra(g/cm³) × 1.000.000)
+    const t_fibra  = C / (df * 1000);                                  // mm
+    const t_resina = C * (pct_resina / pct_fibra) / (dm * 1000);       // mm
+    return { t_fibra, t_resina, t: t_fibra + t_resina, C, ld };
+  }
+
+  // ============================================================
+  // PASSO 6+7+8 — Cálculo por segmento
+  // ============================================================
+  // Conicidade: (D_base - D_topo) / altura  (mm/m)
+  const conicidade = (D_base_mm - D_topo_mm) / altura;
+
+  // Gera lista de segmentos conforme planilha:
+// 0.5, engastamento (exato), e depois de 0.5 em 0.5 até a altura total
+const segs_pos = [];
+const L_emp_m = dados.L_emp / 1000; // mm → m
+
+// Primeiro segmento sempre 0.5
+segs_pos.push(0.5);
+
+// Segmento do engastamento (se não coincidir com múltiplo de 0.5)
+if (L_emp_m > 0.5 && Math.abs(L_emp_m % 0.5) > 0.01) {
+  segs_pos.push(parseFloat(L_emp_m.toFixed(3)));
+}
+
+// Segmentos de 0.5 em 0.5 a partir do engastamento até o topo
+let p = Math.ceil(L_emp_m / 0.5) * 0.5; // primeiro múltiplo de 0.5 após engastamento
+if (p <= 0.5) p = 1.0;
+while (p <= altura + 0.001) {
+  segs_pos.push(parseFloat(p.toFixed(2)));
+  p += 0.5;
+}
+
+// Ordena e remove duplicatas
+const segs_unicos = [...new Set(segs_pos)].sort((a, b) => a - b);
+  }
+
+  // Função que calcula tudo para um segmento com espessura total t_fin
+  function calcSeg(pos, t_fin, Di_mm) {
+    // Øext = Øint + 2×t
+    const De_mm = Di_mm + 2 * t_fin;
+    const De_cm = De_mm / 10;
+    const Di_cm = Di_mm / 10;
+
+    // Qxy total para esta espessura (Qxy por unidade × t_fin)
+    const Qxy_seg = {
+      xx: Qxy.xx * t_fin,
+      yy: Qxy.yy * t_fin,
+      xy: Qxy.xy * t_fin,
+      zz: Qxy.zz * t_fin,
+    };
+
+    // E1, E2, G do segmento (Eq. 49/50/51)
+    const E1_seg = t_fin > 0
+      ? (Qxy_seg.xx - (Qxy_seg.xy * Qxy_seg.xy) / Qxy_seg.yy) / t_fin
+      : E1;
+    const E2_seg = t_fin > 0
+      ? (Qxy_seg.yy - (Qxy_seg.xy * Qxy_seg.xy) / Qxy_seg.xx) / t_fin
+      : E2;
+    const G_seg = Qxy.zz;   // independente de t
+
+    // Momento de inércia (cm⁴)
+    const I_cm4 = (Math.PI / 64) * (Math.pow(De_cm,4) - Math.pow(Di_cm,4));
+    const I_mm4 = I_cm4 * 1e4;
+
+    // Distância da carga até o segmento (acima do engaste)
+    const L_seg = L_util - Math.max(0, pos - L_emp);  // m
+    if (L_seg <= 0) return { pos, Di_mm, De_mm, t_fin, I_cm4, E1_seg,
+      empotrado: true, w_mm: 0, M_daNcm: 0, W_cm3: 0, S_kgf: 0, S_MPa: 0, CS: null };
+
+    const L_mm = L_seg * 1000;
+
+    // Deflexão — Eq. 52/53: w(x) = F·x² / (6·E·I) · (3·L_total - x)
+    const w_mm = (F * L_mm*L_mm * (3*(L_util*1000) - L_mm)) / (6 * E1_seg * I_mm4);
+
+    // Momento máximo — Eq. 54: M = F × L_seg
+    const M_Ncm    = F * L_mm / 10;     // N·cm  (L em mm → /10 para cm)
+    const M_daNcm  = M_Ncm / 10;        // daN·cm
+
+    // Módulo resistente — Eq. 55: W = π/32 × (De⁴ - Di⁴) / De
+    const W_cm3 = (Math.PI / 32) * (Math.pow(De_cm,4) - Math.pow(Di_cm,4)) / De_cm;
+
+    // Tensão por flexão — Eq. 56: S = M / W
+    const S_kgf = W_cm3 > 0 ? M_daNcm / W_cm3 : 0;       // kgf/cm²
+    const S_MPa = S_kgf * 0.0981;                          // MPa
+
+    // CS com esta espessura
+    const CS = S_MPa > 0 ? sig_f / S_MPa : 9999;
+
+    return { pos, Di_mm, De_mm, t_fin, I_cm4, E1_seg, G_seg,
+             empotrado: false, w_mm, M_daNcm, W_cm3, S_kgf, S_MPa, CS };
+  }
+
+  // ============================================================
+  // Loop principal — para cada segmento:
+  //   1. Calcula Di (diâmetro interno por conicidade, da BASE para TOPO)
+  //   2. Calcula espessura de 1 camada
+  //   3. Calcula CS com 1 camada
+  //   4. Calcula n_cam = ARRED.CIMA(CS_min / CS_1cam)
+  //   5. Recalcula com n_cam camadas
+  // ============================================================
+  const resultados = [];
+  let flecha_acum  = 0;
+  let peso_total   = 0;
+
+  for (let i = 0; i < segs_pos.length; i++) {
+    const pos = segs_pos[i];
+
+    // Diâmetro interno neste segmento
+    // A base está em pos=0 e o topo em pos=altura
+    // pos=0.5 é o segmento mais próximo da base
+    const dist_do_topo = altura - pos;    // metros desde o topo
+    const Di_mm = D_topo_mm + conicidade * dist_do_topo;
+
+    // Espessura de 1 camada
+    const esp = espessuraCamada(Di_mm);
+    const t1  = esp.t;   // espessura de 1 camada
+
+    // Passo 6: calcula com 1 camada
+    const s1 = calcSeg(pos, t1, Di_mm);
+
+    let n_cam, s_final;
+
+    if (s1.empotrado) {
+      // Segmento enterrado — usa ao menos 1 camada para mostrar geometria
+      n_cam   = 1;
+      s_final = s1;
+    } else {
+      // Passo 7: quantidade de camadas = ARRED.CIMA(CS_min / CS_1cam)
+      // Se CS_1cam já ≥ CS_min, usa 1 camada
+      n_cam = s1.CS >= CS_min
+        ? 1
+        : Math.ceil(CS_min / s1.CS);
+
+      // Limita a 50 camadas
+      n_cam = Math.min(n_cam, 50);
+
+      // Passo 8: recalcula com n_cam camadas
+      const t_fin = n_cam * t1;
+      s_final = calcSeg(pos, t_fin, Di_mm);
+    }
+
+    // Acumula flecha
+    flecha_acum += s_final.empotrado ? 0 : s_final.w_mm;
+
+    // Peso do segmento (0,5m de comprimento)
+    const De_cm = s_final.De_mm / 10;
+    const Di_cm = Di_mm / 10;
+    const vol_cm3 = (Math.PI/4) * (De_cm*De_cm - Di_cm*Di_cm) * 50; // 0,5m = 50cm
+    const peso_seg = vol_cm3 * dens / 1000;  // kg
+    peso_total += peso_seg;
+
+    resultados.push({
+      pos,
+      Di_mm,
+      De_mm:    s_final.De_mm,
+      t_cam:    t1,           // espessura de 1 camada
+      n_cam,
+      t_fin:    n_cam * t1,   // espessura final
+      CS_1cam:  s1.CS,        // CS com 1 camada
+      CS_real:  s_final.CS,   // CS real com n_cam camadas
+      w_mm:     s_final.empotrado ? 0 : s_final.w_mm,
+      M_daNcm:  s_final.M_daNcm,
+      W_cm3:    s_final.W_cm3,
+      S_MPa:    s_final.S_MPa,
+      I_cm4:    s_final.I_cm4,
+      E1_seg:   s_final.E1_seg,
+      empotrado: s_final.empotrado,
+      peso_seg,
+    });
+  }
+
+  // ============================================================
+  // PASSO 9 — Consolidação dos resultados
+  // ============================================================
+  const flecha_total = flecha_acum;   // mm (acumulado = deflexão do topo)
+  const flecha_pct   = (flecha_total / (L_util * 1000)) * 100;
+  const flecha_ok    = flecha_total <= flecha_limite;
+
+  const cs_vals = resultados
+    .filter(r => !r.empotrado && r.CS_real !== null && r.CS_real < 9000)
+    .map(r => r.CS_real);
+  const CS_minimo = cs_vals.length > 0 ? Math.min(...cs_vals) : 0;
+  const todos_ok  = cs_vals.every(cs => cs >= CS_min);
+
+  const consumo_fibra    = peso_total * pct_fibra;    // kg
+  const consumo_resina   = peso_total * pct_resina;   // kg
+  const consumo_catalis  = consumo_resina * 0.03;     // kg (3% da resina)
+
+  const n_cam_vals = resultados.filter(r => !r.empotrado).map(r => r.n_cam);
+  const cam_min = n_cam_vals.length ? Math.min(...n_cam_vals) : 0;
+  const cam_max = n_cam_vals.length ? Math.max(...n_cam_vals) : 0;
+
+  return {
+    // Propriedades do material
+    Vf, Vm, E1, E2, n12, n21, G12, dens, n_helices,
+    // Resultados globais
+    flecha_total, flecha_pct, flecha_ok, flecha_limite,
+    CS_minimo, todos_ok,
+    peso_total, consumo_fibra, consumo_resina, consumo_catalis,
+    cam_min, cam_max,
+    // Por segmento
+    segmentos: resultados,
+    // Entrada
+    params: dados,
+  };
+}
